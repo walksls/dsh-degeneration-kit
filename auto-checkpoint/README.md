@@ -212,6 +212,26 @@ extError: model_param_invalid
 运行时配置文件的优先级高于 `cordis.patch.yml` 里的静态默认值；文件缺失或
 字段缺失时回落到静态配置。
 
+## 安全边界（0.2.3 起）
+
+插件的 HTTP 端点挂了三个约束：
+
+1. **不发任何 CORS 头**。早期版本发 `access-control-allow-origin: *`，任何网页都能跨域读
+   `/dsh-auto-checkpoint/state`（里面有 token 压力、检查点绝对路径、会话拓扑）。
+2. **只接受同源/本机请求**：`Host` 必须是 loopback（挡 DNS rebinding），若带 `Origin` 则必须与本页同源，
+   `sec-fetch-site: cross-site` 一律拒。curl / node 脚本（不带 Origin）照旧可用。
+3. **`POST /dsh-auto-checkpoint/config` 要凭据**：`x-spawn-token` 头，或严格同源的页面请求。
+   早期版本**没有校验**，一个 `text/plain` 简单请求（不触发 preflight）就能改掉压缩阈值。
+
+`x-spawn-token` 取自 `~/.dsh/spawn-token`（首次调用时自动生成，权限 0600）：
+
+```bash
+curl -s -X POST http://127.0.0.1:3081/dsh-auto-checkpoint/config \
+  -H "x-spawn-token: $(cat ~/.dsh/spawn-token)" \
+  -H 'content-type: application/json' \
+  -d '{"triggerTokens": 400000}'
+```
+
 ## 依赖
 
 - 需要 `ctx.tokenMeter`（`dsh-base` 自带）与 `ctx.sessionController`

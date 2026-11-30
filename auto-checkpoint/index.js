@@ -3630,12 +3630,77 @@ export function apply(ctx, config = {}) {
       }
     }
 
+    // 🛑 2026-12-01（issue #3）：**这里曾经写死 `access-control-allow-origin: *`**。
+    //   后果：任何网页（`evil.example`）都能跨域读取 `/dsh-auto-checkpoint/state`，
+    //   拿到 token 压力、检查点绝对路径、会话拓扑；配合 `/config` 无鉴权的 POST，
+    //   再发一个 `text/plain` 简单请求（不触发 preflight）就能**改掉压缩阈值**。
+    //   现在**一个 Cors 头都不发**：本插件的所有消费者（页面内 widget、curl、脚本）
+    //   都是同源或非浏览器，没有任何一处需要通配放行。
     const sendJson = (res, body, status = 200) => {
       res.statusCode = status
       res.setHeader('content-type', 'application/json; charset=utf-8')
       res.setHeader('cache-control', 'no-store')
-      res.setHeader('access-control-allow-origin', '*')
       res.end(JSON.stringify(body))
+    }
+
+    /** Is `host` a loopback literal (with optional port)? */
+    const isLoopbackHost = (host) => {
+      if (typeof host !== 'string') return false
+      const bare = host.trim().toLowerCase().replace(/:\d+$/, '').replace(/^\[|\]$/g, '')
+      return bare === '127.0.0.1' || bare === 'localhost' || bare === '::1'
+    }
+
+    /**
+     * 请求来源闸门（issue #3 的主体）。
+     *
+     * 判据三条，任一不满足即 403：
+     *   ① `Host` 必须是 loopback —— 挡住 DNS rebinding（`evil.example` 解析到 127.0.0.1 时，
+     *      浏览器发出的 `Host` 是 `evil.example`，而 Origin 与它同源 ⇒ 只看 Origin 会被绕过）。
+     *   ② 若带 `Origin`，它必须与 `Host` 同源 —— 挡住所有跨站请求（含 `text/plain` 简单请求）。
+     *   ③ `sec-fetch-site` 若是 `cross-site` 直接拒（这是浏览器给的、页面改不了的信号）。
+     *
+     * 没有 `Origin` 的请求一律放行：curl / node 脚本 / 页面内同源 fetch 都可能不带 Origin，
+     * 而**只有浏览器才会自动附加 Origin**，所以"无 Origin"不是绕过面。
+     */
+    /**
+     * 两个 loopback 主机名是否**指同一个东西**。
+     * `localhost` 与 `127.0.0.1` 在 DNS 上等价（都是本机），浏览器可能一个当 Host、
+     * 另一个当 Origin（用户从 `127.0.0.1:3081` 打开页面却用 `localhost` 拼 fetch 的情况真实存在）。
+     * 放宽这一对不会扩大攻击面：二者都只能指向本机。
+     */
+    const sameHost = (a, b) => {
+      const norm = (h) => String(h ?? '').trim().toLowerCase().replace(/^\[|\]$/g, '')
+      const x = norm(a)
+      const y = norm(b)
+      if (x === y) return true
+      const aliases = ['127.0.0.1', 'localhost', '::1']
+      return aliases.includes(x) && aliases.includes(y)
+    }
+
+    const isTrustedCaller = (req) => {
+      const host = req.headers.host
+      if (!isLoopbackHost(host)) return false
+      const site = req.headers['sec-fetch-site']
+      if (typeof site === 'string' && site.toLowerCase() === 'cross-site') return false
+      const origin = req.headers.origin
+      if (origin === undefined) return true
+      try {
+        const parsed = new URL(origin)
+        if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false
+        const wantPort = parsed.port
+          || (parsed.protocol === 'https:' ? '443' : '80')
+        const hostPort = String(host).match(/:(\d+)$/)?.[1] ?? (parsed.protocol === 'https:' ? '443' : '80')
+        return sameHost(parsed.hostname, String(host).replace(/:\d+$/, ''))
+          && wantPort === hostPort
+      } catch {
+        return false
+      }
+    }
+
+    /** 本插件的写端点：浏览器可发的是同源请求，脚本发的是 spawn-token。 */
+    const hasSpawnToken = async (req) => {
+      const expected = await spawnToken()
+      return req.headers['x-spawn-token'] === expected
     }
 
     const statePayload = (sessionId) => ({
@@ -3703,6 +3768,11 @@ export function apply(ctx, config = {}) {
           kind: 'exact',
           path,
           handler: async (req, res) => {
+            // ① 来源闸门（issue #3）：跨站浏览器请求一律 403，脚本/同源请求照旧。
+            if (!isTrustedCaller(req)) {
+              sendJson(res, { ok: false, error: 'forbidden: cross-site request rejected' }, 403)
+              return
+            }
             try {
               await handler(req, res)
             } catch (error) {
@@ -3729,6 +3799,24 @@ export function apply(ctx, config = {}) {
       if (req.method !== 'POST') {
         sendJson(res, { ok: false, error: 'method not allowed' }, 405)
         return
+      }
+      // ② 写端点鉴权（issue #3）：此前**无任何校验** ⇒ 任何网页一个 text/plain
+      //    简单请求（不触发 preflight）就能改掉 triggerTokens / autoNewSession。
+      //    现在两条腿之一：spawn-token（curl / 脚本）或同源页面（面板自己）。
+      //    同源判定靠 Origin 严格等于本页 Host —— 跨站页面即使塞 text/plain 也会带 Origin。
+      if (!(await hasSpawnToken(req))) {
+        const origin = req.headers.origin
+        let sameOrigin = false
+        if (typeof origin === 'string') {
+          try {
+            const parsed = new URL(origin)
+            sameOrigin = parsed.host.toLowerCase() === String(req.headers.host ?? '').toLowerCase()
+          } catch {}
+        }
+        if (!sameOrigin) {
+          sendJson(res, { ok: false, error: 'forbidden: /config needs a same-origin request or x-spawn-token' }, 403)
+          return
+        }
       }
       let body
       try {
