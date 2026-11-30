@@ -2,4 +2,6 @@ node_modules/
 *.log
 .DS_Store
 test/node_modules/
+
+# 本地备份文件（不是发布内容）
 *.bak-*

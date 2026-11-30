@@ -15,5 +15,21 @@
         # rotationGuard: true
         # shortShareMin: 0.35
         # topUnitShareMin: 0.50
+        # 第三把尺子（2026-12-01 新增）：最长连续相同句 —— 专治"分散型"退化
+        # （A×20 + B×20 + C×20，每个都够不着 minRepeats）。
+        # 实测依据：正常思考最长 6 连，退化最少 45 连，中间 38 连宽是空的 ⇒ 阈值放空隙里。
+        # 0 = 关掉这条判据（退回只用前两把尺子）。
+        # maxRun: 45
+        # 二档预警：达到这个连续数只记日志不折叠（配合 debugFile 才看得见）。
+        # maxRunWarn: 10
+        # 一轮最多折几次（0 = 不限制）。默认 3：防止一秒内注入几十条同构说明，
+        # 那些说明本身会被模型当成复读样本（用户实测 53 条暴雨）。
+        # maxFoldsPerTurn: 3
         # 先观察不落地（强烈建议第一次这样跑一天）：
         # dryRun: true
+        # 诊断落盘（dryRun 时强烈建议配上，否则"开了没反应"）。
+        # 注意：这个文件**只在启动时读**；想不重启就改配置，用热覆盖文件：
+        #   ~/.dsh/thinking-guard.json  例：{"foldToolSteps": false}
+        # （每个 pre-step 检查 mtime，改了当场生效，无需重启）
+        # debugFile: ~/.dsh/thinking-guard.log
+        # foldToolSteps: true
