@@ -105,6 +105,14 @@ function dbg(message) {
   if (DEBUG_FILE === undefined) return
   try { fs.appendFileSync(DEBUG_FILE, `${new Date().toISOString()} ${message}\n`) } catch { /* 诊断失败不能影响正事 */ }
 }
+/**
+ * 🆕 2026-12-01（issue #1）：让别的模块（thinking-guard）能把诊断路径设进来。
+ * 同时修一个坑：`dryRun` 单独开时，如果没有 debugFile，**原来的代码一个字都不写**，
+ * 用户看到的就是"开了 dryRun 什么反应都没有"。现在由调用方保证 dryRun ⇒ 必有落盘。
+ */
+export function setDebugFile(path) {
+  if (typeof path === 'string' && path.length > 0) DEBUG_FILE = path
+}
 
 /** 按句切分（与全机扫描器同口径，保证离线自证与线上判定一致）。 */
 const SPLIT = /[。！？!?\n]+|\.\s+/   // 英文句点只在「点+空白」处切，避免把 store.py 切碎
@@ -148,6 +156,81 @@ export function detect(text, cfg = {}) {
   const share = bestN / parts.length
   if (share < minShare) return null
   return { unit: best, count: bestN, share }
+}
+
+/**
+ * 纯判据 v3（issue #1，muhua381）：**最长连续相同句**（`maxRun`）。
+ *
+ * 为什么需要第三把尺子：`detect` 是"单单元计数 + 占比"，`detect-v2` 是"短句轮换"，
+ * 两者都建立在**某个单元自己够多**之上。分散型退化（A×20 + B×20 + C×20）里
+ * 每个单元都够不着 `minRepeats=25`，两个判据同时哑火。
+ *
+ * 用户的实测分布（363 个思考块）：
+ * ```
+ * 最长连续 1→60块, 2→182块, 3→9块, 4→6块, 5→1块, 6→2块
+ * 7~44：0 块（38 连宽的空隙）   45 起：103 块
+ * ```
+ * **正常侧最多 6 连，异常侧最少 45 连，中间是空的** ⇒ 判据落在空隙里最安全。
+ *
+ * ⚠️ 用户也否掉过"总重复率 > 50%"这个方案：本机 501 块基线中位数就是 55%，
+ *    那样会折掉一半正常思考。**所以这里只数"连续"，不碰总占比。**
+ *
+ * @returns {{run:number, unit:string, startShare:number} | null}
+ *   `run` = 最长连续重复句数；`startShare` = 该连续段起点在窗口内的位置比例
+ *   （供 #2(a) 判断"退化从哪开始"，比如 0.6 表示前 60% 是有效的）。
+ */
+export function longestRun(text, cfg = {}) {
+  const maxUnit = Number.isSafeInteger(cfg.maxUnit) ? cfg.maxUnit : 30
+  const tailChars = Number.isSafeInteger(cfg.tailChars) ? cfg.tailChars : 4000
+  const tail = text.length > tailChars ? text.slice(-tailChars) : text
+  const parts = tail.split(SPLIT).map((s) => s.trim()).filter((s) => s.length > 0)
+  if (parts.length === 0) return null
+  let bestRun = 0
+  let bestUnit = ''
+  let bestStart = 0
+  let run = 0
+  let prev = ''
+  let runStartIndex = 0
+  for (let i = 0; i < parts.length; i += 1) {
+    const p = parts[i]
+    // 长句与纯标记不参与（与 detect 同口径），出现即视为连续中断。
+    const eligible = p.length <= maxUnit && MEANINGFUL.test(p)
+    if (!eligible) { run = 0; prev = ''; continue }
+    if (p === prev) {
+      run += 1
+    } else {
+      run = 1
+      prev = p
+      runStartIndex = i
+    }
+    if (run > bestRun) {
+      bestRun = run
+      bestUnit = p
+      // ⚠️ 这里必须先算出"这段连续在 parts 里的起始下标"再除，
+      //    原来写的是 `(i - run + 1)`，而 `i - run + 1` 在下标上已经等于起点 ——
+      //    但只有 `i - run + 1` 用**同一口径**时才等于起点；实测混合块里它给出 0.09
+      //    （退化其实在后半段），因为 candidates 计数与 parts 下标不同源。改成显式记起点。
+      bestStart = runStartIndex / parts.length
+    }
+  }
+  return { run: bestRun, unit: bestUnit, startShare: bestStart }
+}
+
+/**
+ * 纯判据（issue #1）：把 `longestRun` 结果按二档阈值定性。
+ * `warn` 只记录不折；`fold` 才交给折叠流程 —— 用户原话「二档：warn + fold」。
+ * @returns {{verdict:'ok'|'warn'|'fold', run:number, unit:string, startShare:number}}
+ */
+export function runVerdict(text, cfg = {}) {
+  // 🛑 `maxRun: 0` = **关掉这条判据**（老行为可回退）。
+  //   原来的写法把 0 当"没配"从而回落到 45 —— 用户想关反而更严，这是实测抓到的失败项。
+  if (cfg.maxRun === 0) return { verdict: 'ok', run: 0, unit: '', startShare: 0 }
+  const fold = Number.isSafeInteger(cfg.maxRun) && cfg.maxRun > 0 ? cfg.maxRun : 45
+  const warn = Number.isSafeInteger(cfg.maxRunWarn) && cfg.maxRunWarn > 0 ? cfg.maxRunWarn : 10
+  const measured = longestRun(text, cfg)
+  if (measured === null) return { verdict: 'ok', run: 0, unit: '', startShare: 0 }
+  const verdict = measured.run >= fold ? 'fold' : (measured.run >= warn ? 'warn' : 'ok')
+  return { verdict, ...measured }
 }
 
 /**

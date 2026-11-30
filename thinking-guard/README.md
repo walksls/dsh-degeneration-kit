@@ -42,6 +42,24 @@ DSH 会把历史里的 `reasoning` 块回传给上游（`@deepseek-ai/dsh-llm-pi
 | `rotationGuard` | true | **v2 判据开关**（短句轮换 / 英文碎片）。`false` = 退回只用原判据 |
 | `shortShareMin` | 0.35 | v2：极短段（≤3 词）占尾窗段数的比例下限 |
 | `topUnitShareMin` | 0.50 | v2：最高频 5 个段合计占尾窗段数的比例下限 |
+| `maxRun` | 45 | **v3 判据**：最长连续相同句达此值即折叠。`0` = 关掉这条判据 |
+| `maxRunWarn` | true | v3 的二档：达 `maxRunWarn`（默认 10）连只记日志、不折叠 |
+| `maxFoldsPerTurn` | 3 | 一轮最多折几次。`0` = 不限制（老行为，会灌通知暴雨） |
+
+### 三条与「改了不生效」有关的说明（0.2.2）
+
+1. **`cordis.patch.yml` 只在启动时读。** 改它必须重启 web，改完不生效不是 bug。
+2. **想不重启就改**：写 `~/.dsh/thinking-guard.json`，例如
+   ```json
+   { "foldToolSteps": false, "maxFoldsPerTurn": 1 }
+   ```
+   插件每个 `agent/pre-step` 检查它的 mtime，变了**当场生效**（白名单：`enabled` / `foldToolSteps` /
+   `dryRun` / `includeSubagents` / `rotationGuard` / `maxRun` / `maxRunWarn` / `maxFoldsPerTurn` 等行为旋钮）。
+   解析失败会 `warn` 出来并沿用旧值，不会静默。
+3. **`dryRun` 不再要求配 `debugFile`**：只开 `dryRun` 时诊断自动落到
+   `~/.dsh/thinking-guard.log`，并用一条 `warn` 告诉你路径。以前两个键是耦合的，
+   只开 `dryRun` 会一个字都不写——看起来就是"没反应"。
+
 
 ## 为什么整段遮蔽，而不是只剪「纯思考步」
 

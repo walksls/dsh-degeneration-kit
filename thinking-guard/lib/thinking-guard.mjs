@@ -85,11 +85,13 @@
 export const name = 'thinking-guard'
 
 // 与急停阀共用同一套判据；装机后两个文件同在 preset 的 lib/ 下，相对导入成立。
-import { detect } from './escape-valve.mjs'
+import { detect, runVerdict, setDebugFile } from './escape-valve.mjs'
 // v2（2026-10-14）：英文碎片轮换的第二把尺子。**只给本插件用**，不塞进共享 detect
 // （急停阀的动作是 agent.cancel，比折叠更猛，不该被新阈值连坐）。
 import { rotationHit } from './detect-v2.mjs'
 import fs from 'node:fs'
+import { homedir } from 'node:os'
+import { join } from 'node:path'
 
 /** 只由 config.debugFile 开启的诊断落盘（生产默认关；headless 下 ctx.logger 看不到）。 */
 let DEBUG_FILE
@@ -112,11 +114,37 @@ export function findDegenerate(content, cfg = {}) {
     if (block.type !== 'reasoning') return
     const text = typeof block.text === 'string' ? block.text : ''
     if (text.length < minChars) return
-    // 两把尺子并联：老判据（同一句逐字复读，中文为主），没中就再试 v2（短句轮换，英文碎片）。
-    // 顺序有意义：老判据阈值严、误报低，先让它判；v2 只在它放行时才补刀。
-    const hit = detect(text, cfg) ?? (cfg.rotationGuard === false ? null : rotationHit(text, cfg))
+    // 三把尺子并联（issue #1 加了第三把）：
+    //   ① 老判据 `detect`：同一句逐字复读（中文为主），阈值严、误报低 —— 先让它判；
+    //   ② v2 `rotationHit`：短句轮换（英文碎片），只在①放行时补刀；
+    //   ③ v3 `runVerdict`：**最长连续相同句**。它独立于前两者的"单单元计数"假设，
+    //      专治分散型退化（A×20+B×20+C×20，每个都不够 minRepeats）。
+    //      用户实测：正常侧最长 6 连、异常侧最少 45 连，中间 38 连宽的空隙。
+    let hit = detect(text, cfg)
+    let via = hit === null ? undefined : 'repeat'
+    if (hit === null && cfg.rotationGuard !== false) {
+      hit = rotationHit(text, cfg)
+      if (hit !== null) via = 'rotation'
+    }
+    if (hit === null && cfg.maxRun > 0) {
+      const verdict = runVerdict(text, cfg)
+      if (verdict.verdict === 'fold') {
+        // count/share 用连续长度与原判据同形的字段，下游 detail 字符串不用改。
+        // ⚠️ share 的算法：用**连续重复句数 / 全文句数**，两把尺子的字段口径一致
+        //    （老判据的 share 是"命中单元句数 / 总句数"）。
+        //    句数用与判据同一个切分口径，别再引第二个函数 —— 那正是踩过的坑
+        //    （曾写 `countSentences(...)` 而它根本不存在，导致整个 sweep 抛错被吞）。
+        const sentences = text.split(/[。！？!?\n]+/).filter((p) => p.trim().length > 0).length
+        hit = { unit: verdict.unit, count: verdict.run, share: sentences > 0 ? verdict.run / sentences : 0 }
+        via = 'run'
+      } else if (verdict.verdict === 'warn') {
+        // 二档的"warn"：只记录不折（用户原话「maxRunWarn: 10 # 只记录不折」）。
+        hits.push({ index, chars: 0, unit: verdict.unit, count: verdict.run, share: 0, via: 'run-warn', warnOnly: true })
+        return
+      }
+    }
     if (hit === null) return
-    hits.push({ index, chars: text.length, ...hit })
+    hits.push({ index, chars: text.length, ...hit, via })
   })
   return hits
 }
@@ -152,6 +180,16 @@ function isSubagent(agent) {
  *      正是它让模型开始编造用户说过的话（用户实报过的现象）；
  *   ③ 只说**发生了什么**，把"该怎么办"留给模型自己判断。
  */
+/** 🆕 issue #1：最长连续相同句达此值即折叠（用户实测：正常侧最长 6 连，异常侧最少 45 连）。 */
+export const DEFAULT_MAX_RUN = 45
+
+/**
+ * 🆕 issue #2(d)：一轮最多折几次。
+ * 取 3 的依据：53 条暴雨里绝大多数是同一轮的连续退化步，只留 3 条说明就够表达
+ * "这段退化被折叠了"；再多只是往上下文里灌同构样本。
+ */
+export const DEFAULT_MAX_FOLDS_PER_TURN = 3
+
 export const DEFAULT_NOTE = '⟪thinking-guard⟫ 上一步的思考退化成了复读，已从模型可见历史中折叠'
   + '（原文仍保存在本地会话日志里）。这是一条插件提示，不是用户发言。'
 
@@ -223,7 +261,12 @@ export function buildFoldNote(info, cfg = {}) {
   // ⭐ 这一句就是 arXiv 2601.05693 那条"软干预"（结论诱导）在 DSH 里**唯一可验证**的落点：
   //    阀在流上掐掉复读，但 cancel 会把排队/引导消息一起作废（实测 `outcome: canceled`），
   //    真正能到模型眼前的只有"替换掉毒块的这段说明"。
-  lines.push('（该步内容已折叠；原文仍在本地日志里。）')
+  //
+  // 🛑 2026-12-01（issue #2(c)）：**这里原本缺消歧句**。
+  //    `DEFAULT_NOTE` 结尾有「这是一条插件提示，不是用户发言」，而这条折叠说明没有。
+  //    后果（用户实报）：模型把这行当成人写的新指令，接下来开始"回应"它，
+  //    甚至编造用户说过的话。**没有署名的第二人称文本，在模型眼里就是用户发言。**
+  lines.push('（该步内容已折叠；原文仍在本地日志里。这是一条插件提示，不是用户发言。）')
   return lines.join('\n')
 }
 
@@ -261,7 +304,7 @@ function describeResult(session, seq, call) {
 }
 
 /** 扫一遍这个会话里还没检查过的 surface 节点。 */
-function sweep(ctx, session, cfg, state, turn, step) {
+function sweep(ctx, session, cfg, state, skipTally, turnFoldCount) {
   let s = state.get(session)
   if (s === undefined) {
     // 被替换掉的节点会从 surface 里消失（`applySurfacePlan` 是 splice），
@@ -280,14 +323,29 @@ function sweep(ctx, session, cfg, state, turn, step) {
     const message = session.deriveEventMessage(event)
     if (message === null || !Array.isArray(message.content)) { s.seen.add(seq); continue }
     const hits = findDegenerate(message.content, cfg)
-    if (hits.length === 0) { s.seen.add(seq); continue }
-    const chars = hits.reduce((sum, hit) => sum + hit.chars, 0)
-    const detail = hits.map((hit) => `#${hit.index}${hit.via === 'rotation' ? '[轮换]' : ''}「${hit.unit.slice(0, 12)}」×${hit.count}/${Math.round(hit.share * 100)}%`).join(' ')
+    // 二档的 warn 帧只记录、不参与折叠（issue #1：#2 里那 53 条通知暴雨的教训之一 ——
+    // 任何"每步都刷一条"的东西都会被灌成复读样本）。
+    const folding = hits.filter((hit) => hit.warnOnly !== true)
+    const warned = hits.filter((hit) => hit.warnOnly === true)
+    if (warned.length > 0 && cfg.maxRunWarn) {
+      dbg(`maxRun 预警 seq ${seq}（只记录不折）：${warned.map((h) => `#${h.index}「${h.unit.slice(0, 12)}」×${h.count}`).join(' ')}`)
+    }
+    if (folding.length === 0) { s.seen.add(seq); continue }
+    const chars = folding.reduce((sum, hit) => sum + hit.chars, 0)
+    const detail = folding.map((hit) => `#${hit.index}${hit.via === 'rotation' ? '[轮换]' : hit.via === 'run' ? '[连续]' : ''}「${hit.unit.slice(0, 12)}」×${hit.count}/${Math.round(hit.share * 100)}%`).join(' ')
 
     const step = describeStep(session, message)
     if (step.calls.length > 0 && !cfg.foldToolSteps) {
       s.seen.add(seq)
-      dbg(`命中但跳过 seq ${seq}（含工具调用，foldToolSteps=false）：${detail}`)
+      const why = `命中但跳过 seq ${seq}（含工具调用，foldToolSteps=false）：${detail}`
+      dbg(why)
+      // 🆕 issue #2(b)：**必须让用户看见**。原来这条只走 dbg()，而 dbg 没配 debugFile 就
+      //    一个字都不写 —— 用户改了配置后既没生效、日志里又毫无痕迹，只能猜。
+      skipTally.skipped += 1
+      skipTally.lastDetail = detail
+      if (skipTally.skipped === 1) {
+        ctx.logger?.warn?.(`[${name}] ${why}`)
+      }
       continue
     }
     // ⚠️ 配对不完整时**不记 seen**：等结果落进 surface 之后的下一次 pre-step 再剪。
@@ -301,12 +359,31 @@ function sweep(ctx, session, cfg, state, turn, step) {
       dbg(`DRY-RUN 命中 seq ${seq}：${chars} 字符 span=${plan.span.length} 节点 ${detail}`)
       continue
     }
+    // 🆕 issue #2(d)：**折叠通知限流**。
+    //
+    // 用户实测：一秒内注入 53 条，全是 `role: "user"` + 同构文本。
+    // 这不是"多了几条提示"，而是**往上下文里灌了 53 个复读样本** —— 插件本来是治复读的，
+    // 结果自己造了一座复读训练场（用户质疑的闭环很可能就有这一环）。
+    //
+    // 为什么是"限流"而不是"合并成一条"：
+    //   合并需要一次 `replace` 覆盖"上一条说明 + 本条 span"，而两者之间**夹着正常消息**，
+    //   区间替换会把正常内容一起折掉；拆成两次替换则每条仍各留一条说明，等于没合并。
+    //   测试过 `sourceEventSeqs` 跨节点组合也不被 `assertSourceEventReferences` 接受。
+    //   ⇒ 采任务单给的另一个选项：**每轮最多折 N 次**（`maxFoldsPerTurn`，默认 3）。
+    //   超出后**保留原文不折**（不是偷偷丢掉）—— 宁可在这一轮里留着，也不灌 50 条同构提示。
+    const folded = turnFoldCount.get(session) ?? 0
+    if (cfg.maxFoldsPerTurn > 0 && folded >= cfg.maxFoldsPerTurn) {
+      s.seen.add(seq)
+      skipTally.throttled = (skipTally.throttled ?? 0) + 1
+      dbg(`命中但本轮已达折叠上限 seq ${seq}（${folded}/${cfg.maxFoldsPerTurn}）：${detail}`)
+      continue
+    }
     const note = step.calls.length === 0
       ? cfg.note
       : buildFoldNote({
-        unit: hits[0].unit,
-        count: hits[0].count,
-        share: hits[0].share,
+        unit: folding[0].unit,
+        count: folding[0].count,
+        share: folding[0].share,
         text: step.text,
         results: plan.span.slice(1).map((rs, i) => describeResult(session, rs, step.calls[i]))
       }, cfg)
@@ -337,7 +414,8 @@ function sweep(ctx, session, cfg, state, turn, step) {
       s.seen.add(seq)
       s.folds += 1
       s.chars += chars
-      dbg(`已折叠 seq ${seq}（${plan.span.length} 节点 / ${chars} 字符）：${detail}`)
+      turnFoldCount.set(session, folded + 1)
+      dbg(`已折叠 seq ${seq}（${plan.span.length} 节点 / ${chars} 字符，本轮第 ${folded + 1} 次）：${detail}`)
       ctx.logger?.info?.(`[${name}] 折叠 seq ${seq} 的退化思考（${plan.span.length} 节点 / ${chars} 字符）：${detail}`)
     } catch (error) {
       s.seen.add(seq)
@@ -347,9 +425,47 @@ function sweep(ctx, session, cfg, state, turn, step) {
   }
 }
 
+/**
+ * 🆕 2026-12-01（issue #2(b)）：配置热重载。
+ *
+ * 病根：`cfg` 是 `apply()` 里现算的一个**常量对象**，进程活多久它就用多久。
+ * 用户把 `foldToolSteps: false` 写进 `cordis.patch.yml` 后，cordis 并不会把新值
+ * 塞回已经传给 apply 的那个 `config` 引用 ⇒ 内存里永远是启动时的 `true`，
+ * 于是"改了不生效"，而日志里**一个字都没有**（跳过分支只走 `dbg()`，而 `dbg` 要
+ * 配了 `debugFile` 才写）——用户看到的就是"它当没这回事"。
+ *
+ * 修法两层，缺一不可：
+ *   ① **热覆盖文件** `~/.dsh/thinking-guard.json`：每个 pre-step 检查 mtime，
+ *      变了就重读并**当场替换 cfg 的字段**（与 auto-checkpoint 的运行时文件同款口径）。
+ *      这样不重启也能改 `foldToolSteps`。
+ *   ② 就算用户改的是 `cordis.patch.yml`（那确实要重启），也要**说出来**：
+ *      检测到 `foldToolSteps` 真跳过过折叠时，直接 `ctx.logger.warn` 一条，
+ *      并明确写"若刚改过配置请重启"。
+ */
+const CONFIG_OVERRIDE_PATH = join(homedir(), '.dsh', 'thinking-guard.json')
+
+/** 可被热覆盖的键白名单 —— 只有"行为旋钮"进得来，判据阈值不跟着乱动。 */
+const HOT_KEYS = [
+  'enabled', 'foldToolSteps', 'dryRun', 'includeSubagents', 'rotationGuard',
+  'minRepeats', 'minShare', 'shortShareMin', 'topUnitShareMin', 'maxRun', 'maxRunWarn'
+]
+
 export function apply(ctx, config = {}) {
-  if (typeof config.debugFile === 'string' && config.debugFile.length > 0) DEBUG_FILE = config.debugFile
-  dbg(`apply 被调用：enabled=${config.enabled}`)
+  // 🆕 issue #1：`dryRun` 与 `debugFile` 解耦。
+  //
+  // 老坑（任务单原话）：`if (DEBUG_FILE === undefined) return` ⇒ 只开 `dryRun` 不配
+  // `debugFile`，诊断**一个字都不写**，用户看到的就是"开了 dryRun 什么反应都没有"。
+  // 处置：dryRun 打开而没指定 debugFile 时，**自动落到默认位置**并明说在哪。
+  const DEFAULT_DEBUG_FILE = join(homedir(), '.dsh', 'thinking-guard.log')
+  if (typeof config.debugFile === 'string' && config.debugFile.length > 0) {
+    DEBUG_FILE = config.debugFile
+  } else if (config.dryRun === true) {
+    DEBUG_FILE = DEFAULT_DEBUG_FILE
+    // 用 warn 而不是 info：这是"你要找的东西在哪"的信息，不该被日志级别吞掉。
+    ctx.logger?.warn?.(`[thinking-guard] dryRun 已开但没配 debugFile，诊断自动写到 ${DEFAULT_DEBUG_FILE}`)
+  }
+  if (DEBUG_FILE !== undefined) setDebugFile(DEBUG_FILE)
+  dbg(`apply 被调用：enabled=${config.enabled} dryRun=${config.dryRun} debugFile=${DEBUG_FILE ?? '(无)'}`)
   // 重启验证用：这一行能区分"新代码上了没有"（旧版没有它）。
   dbg(`v2 判据（短句轮换）：${config.rotationGuard === false ? '关' : '开'}`
     + `（阈值 极短句≥${typeof config.shortShareMin === 'number' ? config.shortShareMin : 0.35}`
@@ -374,10 +490,70 @@ export function apply(ctx, config = {}) {
     textChars: Number.isSafeInteger(config.textChars) ? config.textChars : 200,
     includeSubagents: config.includeSubagents !== false,
     dryRun: config.dryRun === true,
+    // 🆕 issue #1：`maxRun` 是**判据**而不是开关（见 sweep 里的长跑分支）。0 = 关。
+    maxRun: Number.isSafeInteger(config.maxRun) ? config.maxRun : DEFAULT_MAX_RUN,
+    maxRunWarn: config.maxRunWarn !== false,
+    // 🆕 issue #2(d)：一轮最多折几次。0 = 不限制（老行为，会灌通知暴雨）。
+    maxFoldsPerTurn: Number.isSafeInteger(config.maxFoldsPerTurn) ? config.maxFoldsPerTurn : DEFAULT_MAX_FOLDS_PER_TURN,
     note: typeof config.note === 'string' && config.note.length > 0 ? config.note : DEFAULT_NOTE
   }
+
+  /**
+   * 热覆盖层（issue #2(b)）：`~/.dsh/thinking-guard.json` 改了不用重启。
+   * mtime 变了才重读，读失败就保留旧值并**明说**——不静默。
+   */
+  let overrideStamp = -1
+  let overrideReported = ''
+  const applyOverride = () => {
+    let stamp = -1
+    try {
+      stamp = fs.statSync(CONFIG_OVERRIDE_PATH).mtimeMs
+    } catch {
+      // 文件不存在是常态（默认没有覆盖层），不是错误。
+      if (overrideStamp !== -1) {
+        overrideStamp = -1
+        ctx.logger?.info?.(`[${name}] 热覆盖文件已移除，行为回到 cordis.patch.yml 的配置`)
+      }
+      return
+    }
+    if (stamp === overrideStamp) return
+    let parsed
+    try {
+      parsed = JSON.parse(fs.readFileSync(CONFIG_OVERRIDE_PATH, 'utf8'))
+    } catch (error) {
+      const why = `热覆盖文件解析失败，沿用旧值：${String(error)}`
+      if (why !== overrideReported) {
+        overrideReported = why
+        ctx.logger?.warn?.(`[${name}] ${why}（${CONFIG_OVERRIDE_PATH}）`)
+      }
+      overrideStamp = stamp
+      return
+    }
+    overrideStamp = stamp
+    const changed = []
+    for (const key of HOT_KEYS) {
+      if (!(key in parsed)) continue
+      const value = parsed[key]
+      if (key === 'note') continue
+      if (typeof value !== 'boolean' && typeof value !== 'number') continue
+      if (cfg[key] === value) continue
+      cfg[key] = value
+      changed.push(`${key}=${String(value)}`)
+    }
+    if (changed.length > 0) {
+      overrideReported = ''
+      ctx.logger?.info?.(`[${name}] 热重载生效：${changed.join(' ')}`)
+      dbg(`热重载生效：${changed.join(' ')}`)
+    }
+  }
+  applyOverride()
+
   /** session -> { seen:Set<seq>, folds:number, chars:number } */
   const state = new WeakMap()
+  /** session -> 本"轮"已折次数（issue #2(d) 的限流计数） */
+  const turnFoldCount = new WeakMap()
+  /** 本轮已跳过/被限流的统计，供一条汇总 warn 用 */
+  const skipTally = { skipped: 0, throttled: 0, lastDetail: '' }
 
   // ⚠️ 必须走中间件形状：每条 return 路径都要 next()（漏调会让全机会话哑火）。
   // ⚠️ 不能挂 `session/event`：Session.append 拒绝在别的 append 正在发布时重入。
@@ -385,7 +561,9 @@ export function apply(ctx, config = {}) {
     try {
       const session = agent?.session
       if (session !== undefined && !signal?.aborted && (cfg.includeSubagents || !isSubagent(agent))) {
-        sweep(ctx, session, cfg, state, turn, step)
+        // 热覆盖层每个 pre-step 看一眼 mtime（issue #2(b)：改了配置不用重启）。
+        applyOverride()
+        sweep(ctx, session, cfg, state, skipTally, turnFoldCount)
       }
     } catch (error) {
       dbg(`sweep 失败：${String(error)}`)
