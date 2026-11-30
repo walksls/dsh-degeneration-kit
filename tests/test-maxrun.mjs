@@ -24,10 +24,21 @@ check('45 连 run=45', runVerdict(fortyFive).run, 45)
 const sixty = Array(60).fill('好').join('。') + '。'
 check('60 连必须折', runVerdict(sixty).verdict, 'fold')
 
-console.log('\n=== ② 中间 38 连宽的"空隙"：7~44 连一律不折（用户数据里真实样本数为 0） ===')
+console.log('\n=== ② 中间 38 连宽的"空隙"：用户数据里 7~44 连样本数为 0 ===')
+// 🛑 2026-12-01 用户拍板默认 20（初版 45）。所以「空隙」内部现在分两种情况：
+//   <20 且 ≤ maxRunWarn(10) 之外 —— 7~19 会落 warn 档（只记录不折）
+//   ≥20 会 fold
+// 这里逐档断言「判定档位」，不再笼统断言"7~44 一律不折"（那在默认 20 之后已经不成立）。
 for (const n of [7, 20, 30, 44]) {
   const text = Array(n).fill('我们再看看').join('。') + '。'
-  check(`${n} 连落在空隙里 -> 不折`, runVerdict(text).verdict === 'fold' ? 'fold' : 'not-fold', 'not-fold')
+  const v = runVerdict(text).verdict
+  const want = n >= 20 ? 'fold' : (n > 10 ? 'warn' : 'ok')
+  check(`${n} 连（默认 maxRun=20）-> ${want}`, v, want)
+}
+// 显式锁住"指定 45 时它抓不到"，保住"这把尺子看不见轮换"的口径
+for (const n of [7, 20, 30, 44]) {
+  const text = Array(n).fill('我们再看看').join('。') + '。'
+  check(`${n} 连在 maxRun=45 下不折（空隙仍空）`, runVerdict(text, { maxRun: 45 }).verdict === 'fold' ? 'fold' : 'not-fold', 'not-fold')
 }
 
 console.log('\n=== ③ 二档：warn（默认 10）只记录不折 ===')
@@ -57,7 +68,7 @@ const scattered = (unit, n) => Array(n).fill(unit).join('。') + '。'
 const spread = scattered('甲方案', 20) + scattered('乙方案', 20) + scattered('丙方案', 20)
 const oldHit = detect(spread, { minRepeats: 25, minShare: 0.2, topUnitShareMin: 0.5 })
 check('老判据（单单元计数）对这种写法没命中', oldHit === null, true)
-check('新判据 run=20 -> warn 档（默认阈值下不折）', runVerdict(spread).verdict, 'warn')
+check('新判据 run=20 -> fold（默认 20，正好够到）', runVerdict(spread).verdict, 'fold')
 
 // 单句 50 连：两把都该抓
 const single = scattered('我们再看看', 50)
@@ -74,23 +85,21 @@ check('maxRun=0 时 60 连也不折', runVerdict(sixty, { maxRun: 0 }).verdict, 
 
 
 console.log('\n=== ⑧ 任务单指定的样本：A×20 + B×20 + C×20 + 正常 40 段 ===')
-// 任务单要求「断言 maxRun=45 能抓到」—— 注意这里有个口径要说清：
-// 这个样本的**最长连续**只有 20（每句各自 20 连，彼此不同），所以 maxRun=45 抓不到它。
-// 抓到它需要 maxRun ≤ 20。这不是 bug，是两把尺子的分工：
-//   · maxRun 量"连续"，天生看不见 A→B→C 的轮换；
-//   · 分散型退化的正确判据是"多个单元各自高频"，那属于 detect 的 minRepeats/minShare 口径。
-// 所以这里如实断言两件事：默认 45 抓不到、调到 20 才抓到。
+// 这个样本的**最长连续**只有 20（每句各自 20 连，彼此不同），所以：
+//   · maxRun=45 抓不到它（连续口径看不见 A→B→C 的轮换）；
+//   · maxRun=20 正好够到它。
+// 2026-12-01 用户拍板把默认从 45 改成 20 ⇒ **默认就会 fold 它**。
+// 这不是 bug，是刻意选的：20 正好是这个样本的连续长度，也是"早点开始管"的位置。
+// 想看"45 抓不到"那个老行为，要显式传 maxRun:45（下面第 100 行就是干这个的）。
 const A20 = Array(20).fill('甲方案').join('。') + '。'
 const B20 = Array(20).fill('乙方案').join('。') + '。'
 const C20 = Array(20).fill('丙方案').join('。') + '。'
 const normal40 = Array.from({ length: 40 }, (_, i) => `第${i}句是正常的分析内容各不相同`).join('。') + '。'
 const taskSample = normal40 + A20 + B20 + C20
 check('任务单样本：最长连续 = 20', longestRun(taskSample).run, 20)
-check('默认 maxRun=45 抓不到它（连续口径看不见轮换）', runVerdict(taskSample).verdict !== 'fold', true)
-check('把 maxRun 调到 20 才抓到', runVerdict(taskSample, { maxRun: 20 }).verdict, 'fold')
-check('它会被 warn 档记下来（默认阈值 10）', runVerdict(taskSample).verdict, 'warn')
-// 纯正常 40 段不该有任何动静
-check('只有正常 40 段 -> ok', runVerdict(normal40).verdict, 'ok')
+check('显式 maxRun=45 时抓不到它（连续口径看不见轮换）', runVerdict(taskSample, { maxRun: 45 }).verdict !== 'fold', true)
+check('默认 20 就会 fold 它', runVerdict(taskSample).verdict, 'fold')
+check('纯正常 40 段不该有任何动静', runVerdict(normal40).verdict, 'ok')
 
 console.log(`\n结果：${pass} 过 / ${fail} 败 / 共 ${pass + fail}`)
 process.exit(fail === 0 ? 0 : 1)

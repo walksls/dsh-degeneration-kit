@@ -116,6 +116,14 @@ export function setDebugFile(path) {
 
 /** 按句切分（与全机扫描器同口径，保证离线自证与线上判定一致）。 */
 const SPLIT = /[。！？!?\n]+|\.\s+/   // 英文句点只在「点+空白」处切，避免把 store.py 切碎
+
+/**
+ * `maxRun` 的默认折叠线 —— 🛑 **必须与 `thinking-guard.mjs` 里的 `DEFAULT_MAX_RUN` 保持一致**。
+ * 那个文件 import 本文件，本文件不能反过来 import 它（会成环），所以这个数在两处各写一份。
+ * 改默认值时**两个文件都要改**：2026-12-01 从 45 改 20 时只改了 thinking-guard.mjs，
+ * 导致 runVerdict 仍按 45 判、4 项测试失败。
+ */
+const DEFAULT_MAX_RUN = 20
 /**
  * 重复单元必须含至少一个"实义字符"（字母/数字/汉字）。
  * 依据：2026-10-07 强制触发实验里，阀把 markdown 代码围栏「```」×3 判成了复读
@@ -223,9 +231,13 @@ export function longestRun(text, cfg = {}) {
  */
 export function runVerdict(text, cfg = {}) {
   // 🛑 `maxRun: 0` = **关掉这条判据**（老行为可回退）。
-  //   原来的写法把 0 当"没配"从而回落到 45 —— 用户想关反而更严，这是实测抓到的失败项。
+  //   原来的写法把 0 当"没配"从而回落到默认值 —— 用户想关反而更严，这是实测抓到的失败项。
+  //
+  // 🛑 回退值必须与 `thinking-guard.mjs` 的 `DEFAULT_MAX_RUN` **同一个数**。
+  //   这里原本各写一份（一个 20 一个 45），改默认值时漏改一处，直接导致 4 项测试失败。
+  //   那个常量在 thinking-guard.mjs，本文件不 import 它（会成环），所以改默认值时两处都要动。
   if (cfg.maxRun === 0) return { verdict: 'ok', run: 0, unit: '', startShare: 0 }
-  const fold = Number.isSafeInteger(cfg.maxRun) && cfg.maxRun > 0 ? cfg.maxRun : 45
+  const fold = Number.isSafeInteger(cfg.maxRun) && cfg.maxRun > 0 ? cfg.maxRun : DEFAULT_MAX_RUN
   const warn = Number.isSafeInteger(cfg.maxRunWarn) && cfg.maxRunWarn > 0 ? cfg.maxRunWarn : 10
   const measured = longestRun(text, cfg)
   if (measured === null) return { verdict: 'ok', run: 0, unit: '', startShare: 0 }
